@@ -1,66 +1,74 @@
-from pre_processing.dataIO import Data
-from pre_processing.CNNfeatures import CnnHash
-from clustering.kmeanscluster import Kmeans
-from clustering.knncluster import knn
-import sys
+"""Landmark retrieval: CNN embeddings -> PCA -> k-means clusters + nearest neighbours."""
+import argparse
+from pathlib import Path
+
 import numpy as np
-from numpy import genfromtxt
 import pandas as pd
-pd.options.display.max_colwidth
 
-hash_mech = CnnHash()  #Hasing mechanisms.
-img_path = sys.argv[1] #Path for the image data
-json_path = sys.argv[2] #Path for json file to be stored.(Should end in json)
-test_img = sys.argv[3]
-test_json_path = sys.argv[4]
+from features import embed_folder
+from unsupervised import fit_kmeans, fit_reducer, nearest
 
 
-data = Data()
-data.genHash(hash_mech=hash_mech, input_path=img_path, output_path=json_path)
+def parse_args():
+    p = argparse.ArgumentParser(prog="python src", description=__doc__)
+    p.add_argument("index", help="folder of database images to search in")
+    p.add_argument("query", help="folder of query images")
+    p.add_argument("--out", type=Path, default=Path("output"))
+    p.add_argument("--test-csv", help="Kaggle test.csv; gives every id in it a submission row")
+    p.add_argument("--backbone", default="resnet50", help="any torchvision classification CNN")
+    p.add_argument("--pca", type=int, default=256, help="embedding size after PCA")
+    p.add_argument("--clusters", type=int, help="number of clusters (default: best silhouette)")
+    p.add_argument("--top-k", type=int, default=100, help="images returned per query")
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--reuse", action="store_true",
+                   help="load embeddings saved in --out by an earlier run instead of recomputing")
+    return p.parse_args()
 
 
-json_data, hashes = data.loadJson("hashes.json")
-
-##########################
-####K-MEANS CLUSTERING####
-##########################
-
-kmeans = Kmeans(json_hash=json_data,hashs=hashes)
-
-clusters = kmeans.clustering(n_clust=15000,inits=30)
-
-kmeans.save(clusters=clusters,path="clusters.pkl") #The path for saving the clusters should end in pkl
-
-Data.genHash(hash_mech=hash_mech, input_path=test_img,output_path=test_json_path)
-
-json_test, test_hashes = Data.loadJson(test_json_path)
-
-clstrid = kmeans.predict(clusters,np.array([json_data[88]['hash']]))
-
-cluster_mem = kmeans.cluster_members(kmeans.labels(clusters),clstrid)
-
-sub_clusters = kmeans.subClustering(clusters=clusters,clusterid=clstrid,no_sub_clusts=3,sub_inits=30)
-
-sub_cstr_id = kmeans.predict(sub_clusters,np.array([json_data[88]['hash']]))
-
-similar_imgs = kmeans.cluster_members(labels=kmeans.labels(sub_clusters),clusterid=sub_cstr_id)
+def get_embeddings(name, folder, args):
+    cache = args.out / f"{name}_embeddings.npz"
+    if args.reuse and cache.exists():
+        saved = np.load(cache)
+        if saved["backbone"] != args.backbone:
+            raise SystemExit(f"{cache} was made with {saved['backbone']}, not {args.backbone}")
+        print(f"Loading {cache}")
+        return saved["ids"], saved["vectors"]
+    print(f"Embedding {folder} with {args.backbone}")
+    ids, vectors = embed_folder(folder, args.backbone, args.batch_size, args.workers)
+    np.savez(cache, ids=ids, vectors=vectors, backbone=args.backbone)
+    return ids, vectors
 
 
-index = pd.read_csv('index.csv', sep=',',header=0)
+def main():
+    args = parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
 
-print("Query image:",list(index.loc[index['id'] == str(json_data[88]['id'])]['url']))
- 
-for i in range(len(similar_imgs)):
-    print ("Relevent keys:", list(index.loc[index['id'] == str(json_data[cluster_mem[similar_imgs[i]]]['id'])]['url']))
+    # 1. CNN embeddings
+    index_ids, index = get_embeddings("index", args.index, args)
+    query_ids, query = get_embeddings("query", args.query, args)
 
-print("###########################")
-print("####K-NEAREST NEIGHBOUR####")
-print("###########################")
+    # 2. Unsupervised learning, fitted on the index images only
+    reducer = fit_reducer(index, args.pca)
+    index, query = reducer.transform(index), reducer.transform(query)
 
-knns = knn(25)
-nebrs = knns.clustering(hashes)
-distns, indices = knns.predict(nebrs,np.array([json_data[88]['hash']]))
+    print("Clustering")
+    kmeans = fit_kmeans(index, args.clusters)
+    pd.concat([
+        pd.DataFrame({"id": index_ids, "split": "index", "cluster": kmeans.labels_}),
+        pd.DataFrame({"id": query_ids, "split": "query", "cluster": kmeans.predict(query)}),
+    ]).to_csv(args.out / "clusters.csv", index=False)
 
-for i in indices[0]:
-    print ("Relevent Keys:", list(index.loc[index['id'] == str(json_data[i]['id'])]['url']))
+    # 3. Retrieval, in Kaggle submission format
+    print("Searching")
+    matches = nearest(index, query, args.top_k)
+    submission = pd.Series([" ".join(index_ids[row]) for row in matches], index=query_ids)
+    if args.test_csv:
+        wanted = pd.read_csv(args.test_csv, dtype=str)["id"]
+        submission = submission.reindex(wanted, fill_value="")
+    submission.rename_axis("id").rename("images").to_csv(args.out / "submission.csv")
+    print(f"Wrote clusters.csv and submission.csv to {args.out}/")
 
+
+if __name__ == "__main__":
+    main()
